@@ -1,0 +1,10 @@
+
+websockets
+httpx
+pydantic
+confluent-kafka
+psycopg[binary]
+pyarrow
+boto3
+python-dotenv
+pytest
