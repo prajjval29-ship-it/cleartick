@@ -13,6 +13,239 @@ from src.cleartick.producer.schemas import TradeEvent
 load_dotenv()
 
 
+EXCHANGE_SYMBOLS = {
+    "coinbase": ["BTC-USD", "ETH-USD", "SOL-USD"],
+    "kraken": ["BTC-USD", "ETH-USD", "SOL-USD"],
+}
+
+
+def insert_heartbeat_gap_tickets(
+    cur,
+    exchange,
+    gap_start_ts,
+    gap_end_ts,
+):
+    """Insert one heartbeat-outage ticket per symbol, idempotently."""
+    for symbol in EXCHANGE_SYMBOLS[exchange]:
+        cur.execute(
+            """
+            INSERT INTO ingestion_gaps (
+                exchange,
+                symbol,
+                gap_type,
+                gap_start_ts,
+                gap_end_ts,
+                status
+            )
+            SELECT %s, %s, 'HEARTBEAT_TIMEOUT', %s, %s, 'OPEN'
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM ingestion_gaps
+                WHERE exchange = %s
+                  AND symbol = %s
+                  AND gap_type = 'HEARTBEAT_TIMEOUT'
+                  AND gap_start_ts = %s
+            )
+            """,
+            (
+                exchange,
+                symbol,
+                gap_start_ts,
+                gap_end_ts,
+                exchange,
+                symbol,
+                gap_start_ts,
+            ),
+        )
+
+
+def _normalize_utc(ts):
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def group_consecutive_buckets(missing_buckets):
+    """Group sorted 1-minute bucket timestamps into [start, end) UTC windows."""
+    if not missing_buckets:
+        return []
+
+    normalized = sorted(
+        _normalize_utc(ts).replace(second=0, microsecond=0)
+        for ts in missing_buckets
+    )
+
+    windows = []
+    window_start = normalized[0]
+    prev_bucket = normalized[0]
+
+    for bucket_ts in normalized[1:]:
+        if bucket_ts == prev_bucket:
+            continue
+        if bucket_ts - prev_bucket == timedelta(minutes=1):
+            prev_bucket = bucket_ts
+        else:
+            windows.append((window_start, prev_bucket + timedelta(minutes=1)))
+            window_start = bucket_ts
+            prev_bucket = bucket_ts
+
+    windows.append((window_start, prev_bucket + timedelta(minutes=1)))
+    return windows
+
+
+def audit_missing_candles(conn, now_utc=None):
+    """Audit closed 1-minute buckets over the last hour and open gap tickets."""
+    audit_now = _normalize_utc(now_utc or datetime.now(timezone.utc))
+    # Align with the 10-second watermark so in-flight or just-ended minutes
+    # still waiting for late trades are not flagged prematurely.
+    latest_closed_bucket = (
+        audit_now - timedelta(minutes=1, seconds=10)
+    ).replace(second=0, microsecond=0)
+    lookback_start = latest_closed_bucket - timedelta(minutes=59)
+
+    tickets_created = 0
+
+    try:
+        with conn.cursor() as cur:
+            for exchange, symbols in EXCHANGE_SYMBOLS.items():
+                for symbol in symbols:
+                    cur.execute(
+                        """
+                        SELECT MIN(bucket_ts)
+                        FROM fact_ohlcv_1m
+                        WHERE exchange = %s
+                          AND symbol = %s
+                        """,
+                        (exchange, symbol),
+                    )
+                    row = cur.fetchone()
+                    earliest_bucket = row[0] if row else None
+
+                    if earliest_bucket is None:
+                        continue
+
+                    earliest_utc = _normalize_utc(earliest_bucket).replace(
+                        second=0, microsecond=0
+                    )
+                    effective_start = max(lookback_start, earliest_utc)
+
+                    if effective_start > latest_closed_bucket:
+                        continue
+
+                    cur.execute(
+                        """
+                        SELECT gs.bucket_ts
+                        FROM generate_series(
+                            %s::timestamptz,
+                            %s::timestamptz,
+                            INTERVAL '1 minute'
+                        ) AS gs(bucket_ts)
+                        WHERE NOT EXISTS (
+                            SELECT 1
+                            FROM fact_ohlcv_1m f
+                            WHERE f.exchange = %s
+                              AND f.symbol = %s
+                              AND f.bucket_ts = gs.bucket_ts
+                        )
+                          AND NOT EXISTS (
+                            SELECT 1
+                            FROM ingestion_gaps g
+                            WHERE g.exchange = %s
+                              AND g.symbol = %s
+                              AND g.status IN (
+                                  'OPEN',
+                                  'NO_TRADES_IN_WINDOW',
+                                  'OUT_OF_RETENTION'
+                              )
+                              AND g.gap_start_ts < gs.bucket_ts + INTERVAL '1 minute'
+                              AND (
+                                  g.gap_end_ts IS NULL
+                                  OR g.gap_end_ts > gs.bucket_ts
+                                  OR (
+                                      g.gap_end_ts = g.gap_start_ts
+                                      AND g.gap_end_ts >= gs.bucket_ts
+                                  )
+                              )
+                        )
+                        ORDER BY gs.bucket_ts
+                        """,
+                        (
+                            effective_start,
+                            latest_closed_bucket,
+                            exchange,
+                            symbol,
+                            exchange,
+                            symbol,
+                        ),
+                    )
+
+                    missing_buckets = [
+                        bucket_ts for (bucket_ts,) in cur.fetchall()
+                    ]
+                    for gap_start_ts, gap_end_ts in group_consecutive_buckets(
+                        missing_buckets
+                    ):
+                        cur.execute(
+                            """
+                            INSERT INTO ingestion_gaps (
+                                exchange,
+                                symbol,
+                                gap_type,
+                                gap_start_ts,
+                                gap_end_ts,
+                                status
+                            )
+                            SELECT %s, %s, 'RECON_MISSING_BAR', %s, %s, 'OPEN'
+                            WHERE NOT EXISTS (
+                                SELECT 1
+                                FROM ingestion_gaps
+                                WHERE exchange = %s
+                                  AND symbol = %s
+                                  AND status IN (
+                                      'OPEN',
+                                      'NO_TRADES_IN_WINDOW',
+                                      'OUT_OF_RETENTION'
+                                  )
+                                  AND gap_start_ts < %s
+                                  AND (
+                                      gap_end_ts IS NULL
+                                      OR gap_end_ts > %s
+                                      OR (
+                                          gap_end_ts = gap_start_ts
+                                          AND gap_end_ts >= %s
+                                      )
+                                  )
+                            )
+                            """,
+                            (
+                                exchange,
+                                symbol,
+                                gap_start_ts,
+                                gap_end_ts,
+                                exchange,
+                                symbol,
+                                gap_end_ts,
+                                gap_start_ts,
+                                gap_start_ts,
+                            ),
+                        )
+                        if cur.rowcount == 1:
+                            tickets_created += 1
+                            print(
+                                f"Missing-candle audit opened ticket: "
+                                f"{exchange} {symbol} "
+                                f"{gap_start_ts.isoformat()} -> "
+                                f"{gap_end_ts.isoformat()}"
+                            )
+
+        conn.commit()
+        return tickets_created
+
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def cleanup_old_staging(conn):
     try:
         with conn.cursor() as cur:
@@ -75,7 +308,7 @@ def main():
     }
 
     consumer = Consumer(config)
-    consumer.subscribe(["trades.raw"])
+    consumer.subscribe(["trades.raw","feed.heartbeat"])
 
     db_config = {
         "host": "127.0.0.1",
@@ -93,9 +326,33 @@ def main():
             last_trade_wall_time = {}
             finalized_buckets = set()
 
+            heartbeat_timeout_seconds = 60
+            startup_time = datetime.now(timezone.utc)
+
+            # Last timestamp at which a trade or heartbeat proved feed activity.
+            last_healthy_ts = {
+                "coinbase": startup_time,
+                "kraken": startup_time,
+            }
+
+            # Set once when a stream first exceeds the timeout; retained until recovery.
+            outage_start_ts = {
+                "coinbase": None,
+                "kraken": None,
+            }
+
+            heartbeat_status = {
+                "coinbase": True,
+                "kraken": True,
+            }
+
             # Staging cleanup: once every hour
             last_cleanup = time.monotonic()
             cleanup_interval = 3600
+
+            # Missing-candle audit: once every 15 minutes
+            last_audit = time.monotonic()
+            audit_interval = 900
 
             # Operational metrics: once every 60 seconds
             metrics_interval = 60
@@ -115,7 +372,12 @@ def main():
                     cleanup_old_staging(conn)
                     last_cleanup = now_monotonic
 
-                # 2. Periodic metrics reporting
+                # 2. Periodic 15-minute missing-candle audit
+                if now_monotonic - last_audit >= audit_interval:
+                    audit_missing_candles(conn)
+                    last_audit = now_monotonic
+
+                # 3. Periodic metrics reporting
                 elapsed = now_monotonic - metrics_window_start
 
                 if elapsed >= metrics_interval:
@@ -140,7 +402,27 @@ def main():
                     lag_total_ms = 0.0
                     lag_samples = 0
 
-                # 3. Heartbeat fallback when Kafka has no message
+
+                # Check feed liveness on every poll using both trades and heartbeats.
+                now_utc = datetime.now(timezone.utc)
+
+                for exchange, last_seen in last_healthy_ts.items():
+                    elapsed_seconds = (now_utc - last_seen).total_seconds()
+
+                    if (
+                        elapsed_seconds > heartbeat_timeout_seconds
+                        and heartbeat_status[exchange]
+                    ):
+                        heartbeat_status[exchange] = False
+                        outage_start_ts[exchange] = last_seen
+
+                        print(
+                            f"FEED TIMEOUT: {exchange} "
+                            f"has had no trades or heartbeats for "
+                            f"{elapsed_seconds:.0f} seconds"
+                        )
+
+                # Heartbeat fallback when Kafka has no message
                 if msg is None:
                     now_utc = datetime.now(timezone.utc)
 
@@ -169,6 +451,52 @@ def main():
                 if msg.error():
                     print(f"Kafka error: {msg.error()}")
                     continue
+                # Process heartbeat messages separately from trade events.
+                if msg.topic() == "feed.heartbeat":
+                    try:
+                        heartbeat = json.loads(
+                            msg.value().decode("utf-8")
+                        )
+
+                        exchange = heartbeat["exchange"]
+                        if exchange not in last_healthy_ts:
+                            raise ValueError(
+                                f"Unknown heartbeat exchange: {exchange}"
+                            )
+
+                        received_at = datetime.now(timezone.utc)
+
+                        if not heartbeat_status[exchange]:
+                            gap_start = outage_start_ts[exchange]
+
+                            if gap_start is not None:
+                                with conn.cursor() as cur:
+                                    insert_heartbeat_gap_tickets(
+                                        cur,
+                                        exchange,
+                                        gap_start,
+                                        received_at,
+                                    )
+                                conn.commit()
+
+                            heartbeat_status[exchange] = True
+                            outage_start_ts[exchange] = None
+                            print(f"FEED RECOVERED: {exchange}")
+
+                        last_healthy_ts[exchange] = received_at
+
+                        # Commit DB ticket (if any) before committing the Kafka offset.
+                        consumer.commit(
+                            message=msg,
+                            asynchronous=False,
+                        )
+
+                    except Exception as e:
+                        conn.rollback()
+                        print(f"Failed to process heartbeat: {e}")
+                        break
+
+                    continue
 
                 try:
                     raw_trade = json.loads(
@@ -176,6 +504,10 @@ def main():
                     )
 
                     trade = TradeEvent.model_validate(raw_trade)
+                    exchange = trade.exchange
+                    received_at = datetime.now(timezone.utc)
+                    recovering_feed = not heartbeat_status[exchange]
+                    recovery_gap_start = outage_start_ts[exchange]
 
                     # Measure exchange event time to ingestion time delay
                     trade_lag_ms = (
@@ -197,8 +529,17 @@ def main():
                         - timedelta(seconds=10)
                     )
 
-                    # 4. Insert into staging and recompute candle
+                    # 4. Insert recovery tickets, staging trade, and recomputed candle
+                    # in the same PostgreSQL transaction.
                     with conn.cursor() as cur:
+                        if recovering_feed and recovery_gap_start is not None:
+                            insert_heartbeat_gap_tickets(
+                                cur,
+                                exchange,
+                                recovery_gap_start,
+                                received_at,
+                            )
+
                         cur.execute(
                             """
                             INSERT INTO raw_trades_staging (
@@ -348,6 +689,13 @@ def main():
 
                     # 5. Commit PostgreSQL before committing Kafka offset
                     conn.commit()
+
+                    # The successfully processed trade proves feed activity.
+                    last_healthy_ts[exchange] = received_at
+                    if recovering_feed:
+                        heartbeat_status[exchange] = True
+                        outage_start_ts[exchange] = None
+                        print(f"FEED RECOVERED: {exchange}")
 
                     consumer.commit(
                         message=msg,
