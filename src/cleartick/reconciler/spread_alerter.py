@@ -266,15 +266,19 @@ def check_silence_rule(
 
 
 def check_dlq_rule(conn, dlq_threshold=DLQ_ALERT_THRESHOLD):
-    """Return latest dlq_count if it exceeds `dlq_threshold`, else None."""
+    """Return highest latest dlq_count across non-alert groups if > `dlq_threshold`."""
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT dlq_count
-                FROM etl_operational_metrics
-                WHERE consumer_group NOT LIKE %s
-                ORDER BY run_ts DESC, metric_id DESC
+                FROM (
+                    SELECT DISTINCT ON (consumer_group) dlq_count
+                    FROM etl_operational_metrics
+                    WHERE consumer_group NOT LIKE %s
+                    ORDER BY consumer_group, run_ts DESC, metric_id DESC
+                ) AS latest_per_group
+                ORDER BY dlq_count DESC
                 LIMIT 1
                 """,
                 ("alert:%",),

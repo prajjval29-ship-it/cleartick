@@ -2,6 +2,7 @@
 websockets
 httpx
 pydantic
+aiokafka==0.15.0
 confluent-kafka
 psycopg[binary]
 pyarrow

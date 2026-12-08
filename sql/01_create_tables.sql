@@ -77,5 +77,7 @@ CREATE TABLE IF NOT EXISTS etl_operational_metrics (
     duplicates_dropped    BIGINT NOT NULL DEFAULT 0,
     dlq_count             BIGINT NOT NULL DEFAULT 0,
     p95_ingestion_lag_ms  NUMERIC(18,8),
+    avg_lag_ms            NUMERIC(18,8),
+    late_event            BIGINT NOT NULL DEFAULT 0,
     alert_last_sent_at    TIMESTAMPTZ
 );

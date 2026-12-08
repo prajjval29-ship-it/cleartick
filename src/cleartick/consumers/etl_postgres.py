@@ -4,6 +4,7 @@ import json
 import os
 import psycopg
 from datetime import timedelta, datetime, timezone
+from decimal import Decimal
 from confluent_kafka import Consumer
 from dotenv import load_dotenv
 
@@ -389,6 +390,136 @@ def recompute_ohlcv_candle(cur, exchange, symbol, event_ts):
     )
 
 
+def _compute_p95(values):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = 0.95 * (len(ordered) - 1)
+    low = int(pos)
+    high = min(low + 1, len(ordered) - 1)
+    weight = pos - low
+    return ordered[low] + weight * (ordered[high] - ordered[low])
+
+
+def is_late_trade_event(
+    exchange,
+    symbol,
+    event_ts,
+    inserted,
+    finalized_buckets,
+    prev_watermark,
+):
+    """Return True when a newly inserted trade belongs to an already-finalized bucket."""
+    if inserted != 1:
+        return False
+    trade_bucket_ts = _normalize_utc(event_ts).replace(second=0, microsecond=0)
+    if (exchange, symbol, trade_bucket_ts) in finalized_buckets:
+        return True
+    if prev_watermark is not None:
+        return trade_bucket_ts + timedelta(minutes=1) <= prev_watermark
+    return False
+
+
+def ensure_etl_metrics_schema(conn):
+    """Idempotently add ETL metric columns for existing PostgreSQL volumes."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            ALTER TABLE etl_operational_metrics
+                ADD COLUMN IF NOT EXISTS avg_lag_ms NUMERIC(18,8),
+                ADD COLUMN IF NOT EXISTS late_event BIGINT NOT NULL DEFAULT 0
+            """
+        )
+    conn.commit()
+
+
+def persist_operational_metrics(
+    conn,
+    run_ts,
+    consumer_group,
+    events_processed,
+    events_per_sec,
+    duplicates_dropped,
+    avg_lag_ms,
+    p95_ingestion_lag_ms,
+    late_event,
+):
+    """Persist one 60-second ETL operational metrics window transactionally."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO etl_operational_metrics (
+                    run_ts,
+                    consumer_group,
+                    events_processed,
+                    events_per_sec,
+                    duplicates_dropped,
+                    p95_ingestion_lag_ms,
+                    avg_lag_ms,
+                    late_event
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    _normalize_utc(run_ts),
+                    consumer_group,
+                    events_processed,
+                    Decimal(f"{events_per_sec:.8f}"),
+                    duplicates_dropped,
+                    Decimal(f"{p95_ingestion_lag_ms:.8f}"),
+                    Decimal(f"{avg_lag_ms:.8f}"),
+                    late_event,
+                ),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        conn.rollback()
+        print(f"Failed to persist ETL metrics: {exc}")
+        return False
+
+
+def report_and_persist_metrics(
+    conn,
+    elapsed_seconds,
+    events_processed,
+    duplicates_dropped,
+    late_events,
+    lag_samples,
+    run_ts=None,
+    consumer_group="cg_postgres_etl",
+):
+    """Compute window metrics, print summary, and persist to etl_operational_metrics."""
+    events_per_sec = (
+        events_processed / elapsed_seconds if elapsed_seconds > 0 else 0.0
+    )
+    avg_lag_ms = sum(lag_samples) / len(lag_samples) if lag_samples else 0.0
+    p95_lag_ms = _compute_p95(lag_samples)
+
+    print(
+        f"ETL Metrics | "
+        f"events_per_sec={events_per_sec:.2f} | "
+        f"avg_lag_ms={avg_lag_ms:.2f} | "
+        f"duplicates_dropped={duplicates_dropped} | "
+        f"late_event={late_events}"
+    )
+
+    return persist_operational_metrics(
+        conn,
+        run_ts=run_ts or datetime.now(timezone.utc),
+        consumer_group=consumer_group,
+        events_processed=events_processed,
+        events_per_sec=events_per_sec,
+        duplicates_dropped=duplicates_dropped,
+        avg_lag_ms=avg_lag_ms,
+        p95_ingestion_lag_ms=p95_lag_ms,
+        late_event=late_events,
+    )
+
+
 def main():
     config = {
         "bootstrap.servers": "localhost:9092",
@@ -410,6 +541,7 @@ def main():
 
     try:
         with psycopg.connect(**db_config) as conn:
+            ensure_etl_metrics_schema(conn)
             print("PostgreSQL ETL consumer started")
 
             max_event_ts_by_stream = {}
@@ -450,8 +582,8 @@ def main():
 
             events_processed = 0
             duplicates_dropped = 0
-            lag_total_ms = 0.0
-            lag_samples = 0
+            late_events = 0
+            lag_samples = []
 
             while True:
                 msg = consumer.poll(timeout=1.0)
@@ -471,26 +603,20 @@ def main():
                 elapsed = now_monotonic - metrics_window_start
 
                 if elapsed >= metrics_interval:
-                    events_per_sec = events_processed / elapsed
-
-                    avg_lag_ms = (
-                        lag_total_ms / lag_samples
-                        if lag_samples > 0
-                        else 0.0
-                    )
-
-                    print(
-                        f"ETL Metrics | "
-                        f"events_per_sec={events_per_sec:.2f} | "
-                        f"avg_lag_ms={avg_lag_ms:.2f} | "
-                        f"duplicates_dropped={duplicates_dropped}"
+                    report_and_persist_metrics(
+                        conn,
+                        elapsed_seconds=elapsed,
+                        events_processed=events_processed,
+                        duplicates_dropped=duplicates_dropped,
+                        late_events=late_events,
+                        lag_samples=lag_samples,
                     )
 
                     metrics_window_start = now_monotonic
                     events_processed = 0
                     duplicates_dropped = 0
-                    lag_total_ms = 0.0
-                    lag_samples = 0
+                    late_events = 0
+                    lag_samples = []
 
 
                 # Check feed liveness on every poll using both trades and heartbeats.
@@ -605,10 +731,16 @@ def main():
                     ).total_seconds() * 1000
 
                     stream_key = (trade.exchange, trade.symbol)
+                    prev_max_event_ts = max_event_ts_by_stream.get(stream_key)
+                    prev_watermark = (
+                        prev_max_event_ts - timedelta(seconds=10)
+                        if prev_max_event_ts is not None
+                        else None
+                    )
 
                     if (
-                        stream_key not in max_event_ts_by_stream
-                        or trade.event_ts > max_event_ts_by_stream[stream_key]
+                        prev_max_event_ts is None
+                        or trade.event_ts > prev_max_event_ts
                     ):
                         max_event_ts_by_stream[stream_key] = trade.event_ts
 
@@ -697,9 +829,17 @@ def main():
 
                     if inserted == 0:
                         duplicates_dropped += 1
+                    elif is_late_trade_event(
+                        trade.exchange,
+                        trade.symbol,
+                        trade.event_ts,
+                        inserted,
+                        finalized_buckets,
+                        prev_watermark,
+                    ):
+                        late_events += 1
 
-                    lag_total_ms += trade_lag_ms
-                    lag_samples += 1
+                    lag_samples.append(trade_lag_ms)
 
                     # 7. Check event-time watermark
                     with conn.cursor() as cur:
