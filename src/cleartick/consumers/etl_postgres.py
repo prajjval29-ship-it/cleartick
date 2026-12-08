@@ -298,6 +298,96 @@ def find_newly_eligible_buckets(
 
     return newly_eligible
 
+def recompute_ohlcv_candle(cur, exchange, symbol, event_ts):
+    cur.execute(
+        """
+        WITH candle AS (
+            SELECT
+                exchange,
+                symbol,
+                date_trunc('minute', event_ts) AS bucket_ts,
+
+                (
+                    array_agg(
+                        price
+                        ORDER BY event_ts ASC, trade_id ASC
+                    )
+                )[1] AS open_price,
+
+                MAX(price) AS high_price,
+                MIN(price) AS low_price,
+
+                (
+                    array_agg(
+                        price
+                        ORDER BY event_ts DESC, trade_id DESC
+                    )
+                )[1] AS close_price,
+
+                SUM(quantity) AS volume,
+
+                SUM(price * quantity)
+                    / NULLIF(SUM(quantity), 0) AS vwap,
+
+                COUNT(*) AS trade_count
+
+            FROM raw_trades_staging
+
+            WHERE exchange = %s
+              AND symbol = %s
+              AND date_trunc('minute', event_ts) =
+                  date_trunc('minute', %s)
+
+            GROUP BY
+                exchange,
+                symbol,
+                date_trunc('minute', event_ts)
+        )
+
+        INSERT INTO fact_ohlcv_1m (
+            exchange,
+            symbol,
+            bucket_ts,
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+            volume,
+            vwap,
+            trade_count,
+            is_backfilled,
+            updated_at
+        )
+
+        SELECT
+            exchange,
+            symbol,
+            bucket_ts,
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+            volume,
+            vwap,
+            trade_count,
+            FALSE,
+            NOW()
+        FROM candle
+
+        ON CONFLICT (exchange, symbol, bucket_ts)
+        DO UPDATE SET
+            open_price = EXCLUDED.open_price,
+            high_price = EXCLUDED.high_price,
+            low_price = EXCLUDED.low_price,
+            close_price = EXCLUDED.close_price,
+            volume = EXCLUDED.volume,
+            vwap = EXCLUDED.vwap,
+            trade_count = EXCLUDED.trade_count,
+            updated_at = NOW()
+        """,
+        (exchange, symbol, event_ts),
+    )
+
 
 def main():
     config = {
@@ -579,113 +669,13 @@ def main():
 
                         # Recompute candle only for a new trade
                         if inserted == 1:
-                            cur.execute(
-                                """
-                                WITH candle AS (
-                                    SELECT
-                                        exchange,
-                                        symbol,
-                                        date_trunc(
-                                            'minute',
-                                            event_ts
-                                        ) AS bucket_ts,
-
-                                        (
-                                            array_agg(
-                                                price
-                                                ORDER BY event_ts ASC,
-                                                         trade_id ASC
-                                            )
-                                        )[1] AS open_price,
-
-                                        MAX(price) AS high_price,
-                                        MIN(price) AS low_price,
-
-                                        (
-                                            array_agg(
-                                                price
-                                                ORDER BY event_ts DESC,
-                                                         trade_id DESC
-                                            )
-                                        )[1] AS close_price,
-
-                                        SUM(quantity) AS volume,
-
-                                        SUM(price * quantity)
-                                            / NULLIF(SUM(quantity), 0)
-                                            AS vwap,
-
-                                        COUNT(*) AS trade_count
-
-                                    FROM raw_trades_staging
-
-                                    WHERE exchange = %s
-                                      AND symbol = %s
-                                      AND date_trunc(
-                                            'minute',
-                                            event_ts
-                                          ) = date_trunc(
-                                            'minute',
-                                            %s
-                                          )
-
-                                    GROUP BY
-                                        exchange,
-                                        symbol,
-                                        date_trunc('minute', event_ts)
-                                )
-
-                                INSERT INTO fact_ohlcv_1m (
-                                    exchange,
-                                    symbol,
-                                    bucket_ts,
-                                    open_price,
-                                    high_price,
-                                    low_price,
-                                    close_price,
-                                    volume,
-                                    vwap,
-                                    trade_count,
-                                    is_backfilled,
-                                    updated_at
-                                )
-
-                                SELECT
-                                    exchange,
-                                    symbol,
-                                    bucket_ts,
-                                    open_price,
-                                    high_price,
-                                    low_price,
-                                    close_price,
-                                    volume,
-                                    vwap,
-                                    trade_count,
-                                    FALSE,
-                                    NOW()
-                                FROM candle
-
-                                ON CONFLICT (
-                                    exchange,
-                                    symbol,
-                                    bucket_ts
-                                )
-                                DO UPDATE SET
-                                    open_price = EXCLUDED.open_price,
-                                    high_price = EXCLUDED.high_price,
-                                    low_price = EXCLUDED.low_price,
-                                    close_price = EXCLUDED.close_price,
-                                    volume = EXCLUDED.volume,
-                                    vwap = EXCLUDED.vwap,
-                                    trade_count = EXCLUDED.trade_count,
-                                    updated_at = NOW()
-                                """,
-                                (
-                                    trade.exchange,
-                                    trade.symbol,
-                                    trade.event_ts,
-                                ),
+                            recompute_ohlcv_candle(
+                                cur,
+                                trade.exchange,
+                                trade.symbol,
+                                trade.event_ts,
                             )
+
 
                     # 5. Commit PostgreSQL before committing Kafka offset
                     conn.commit()
